@@ -1,0 +1,168 @@
+# Checks every pull request before it merges (a merge to main deploys to production):
+#   check:     type check, lint and a production build of the branch.
+#   changes:   which pages the change can reach (scripts/load-check-pages.mjs). A change no
+#              page loads skips pwa and same-look; same-look opens only the pages reached.
+#   same-look: builds main and the branch, opens the same pages at a phone and a desktop
+#              width on both, with the same fixed market data, and compares the screenshots
+#              pixel by pixel (scripts/same-look.mjs). A pull request that shouldn't change
+#              the UI should come back "0 differ". It reports, it doesn't fail: a pull request
+#              that changes the look on purpose differs too, and a red run there only sends a
+#              "run failed" email. Differences show as a warning and in the run summary, with
+#              the diff images uploaded.
+# Neither job needs secrets or touches the live site.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NEXT_TELEMETRY_DISABLED: "1"
+
+jobs:
+  # Which pages the change can reach (scripts/load-check-pages.mjs, shared with the Load check).
+  # A change no page loads (docs, other workflows) skips the app install and same-look checks.
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      pages: ${{ steps.pick.outputs.pages }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: pick
+        run: node scripts/load-check-pages.mjs HEAD^1 >> "$GITHUB_OUTPUT" || echo "pages=all" >> "$GITHUB_OUTPUT"
+
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: Type check
+        run: npm run typecheck
+      - name: Lint
+        run: npm run lint
+      - name: Build
+        run: npm run build
+
+  pwa:
+    needs: changes
+    if: needs.changes.outputs.pages != 'none'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Build and serve the branch
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          (npm run start -- -p 3000 > "$RUNNER_TEMP/next.log" 2>&1 &)
+          for i in $(seq 1 60); do curl -sf http://localhost:3000/login >/dev/null && break; sleep 1; done
+      - name: Install Playwright and Chromium
+        uses: ./.github/actions/playwright
+        with:
+          dir: pwa
+      - name: Check the app installs
+        working-directory: ${{ runner.temp }}/pwa
+        run: |
+          cp "$GITHUB_WORKSPACE/scripts/pwa-check.mjs" .
+          set -o pipefail
+          node pwa-check.mjs http://localhost:3000 | tee report.txt
+      - name: Summary
+        if: always()
+        working-directory: ${{ runner.temp }}/pwa
+        run: '{ echo "### App install check"; echo "\`\`\`"; cat report.txt 2>/dev/null; echo "\`\`\`"; } >> "$GITHUB_STEP_SUMMARY"'
+
+  same-look:
+    needs: changes
+    if: needs.changes.outputs.pages != 'none'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out the branch
+        uses: actions/checkout@v4
+        with:
+          path: branch
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build main and the branch
+        working-directory: .
+        # Both at once, so the step takes one build's time instead of two.
+        run: |
+          for d in main branch; do
+            (cd "$d" && npm ci --no-audit --no-fund && npm run build) > "$RUNNER_TEMP/build-$d.log" 2>&1 &
+          done
+          code=0
+          for job in $(jobs -p); do wait "$job" || code=1; done
+          for d in main branch; do echo "::group::Build $d"; cat "$RUNNER_TEMP/build-$d.log"; echo "::endgroup::"; done
+          exit $code
+      - name: Serve both
+        working-directory: .
+        run: |
+          (cd main && npm run start -- -p 3001 > "$RUNNER_TEMP/main.log" 2>&1 &)
+          (cd branch && npm run start -- -p 3000 > "$RUNNER_TEMP/branch.log" 2>&1 &)
+          for port in 3000 3001; do
+            for i in $(seq 1 60); do curl -sf "http://localhost:$port/login" >/dev/null && break; sleep 1; done
+          done
+      - name: Install Playwright and Chromium
+        uses: ./branch/.github/actions/playwright
+        with:
+          dir: look
+          packages: pixelmatch@7 pngjs@7
+      - name: Compare
+        id: compare
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/look
+        run: |
+          cp "$GITHUB_WORKSPACE/branch/scripts/same-look.mjs" .
+          set -o pipefail
+          # Only the pages the change can reach; every page when it reaches all of them.
+          export PAGES="${{ needs.changes.outputs.pages != 'all' && needs.changes.outputs.pages || '' }}"
+          node same-look.mjs http://localhost:3001 http://localhost:3000 out | tee report.txt
+      - name: Hover shift
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/look
+        run: |
+          cp "$GITHUB_WORKSPACE/branch/scripts/hover-shift.mjs" .
+          node hover-shift.mjs http://localhost:3000
+      - name: Summary
+        if: always()
+        working-directory: ${{ runner.temp }}/look
+        run: '{ echo "### Same-look check (main vs this branch)"; echo "\`\`\`"; cat report.txt 2>/dev/null; echo "\`\`\`"; } >> "$GITHUB_STEP_SUMMARY"'
+      - name: Flag differences
+        if: steps.compare.outcome == 'failure'
+        run: echo "::warning title=Same look::Some screens differ from main. That's expected if this pull request changes the look on purpose; the run summary lists them."
+      - uses: actions/upload-artifact@v4
+        if: steps.compare.outcome == 'failure'
+        with:
+          name: same-look-diffs
+          path: ${{ runner.temp }}/look/out
+          retention-days: 14
